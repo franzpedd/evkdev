@@ -1,0 +1,244 @@
+#include "toolbox/toolbox_dhashtable.h"
+#include "toolbox/toolbox_memory.h"
+#include <string.h>
+
+/* HEADER_ONLY_ASSEMBLER_START */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// internal
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct dhash 
+{
+    char* key;
+    void* value;
+    struct dhash* next;
+};
+
+struct dhashtable
+{
+    dhash* buckets[DHASHTABLE_SIZE];
+    toolbox_memfuncs memfuncs;
+    size_t count;
+};
+
+/// @brief internal string duplication with proper error handling
+static toolbox_result internal_strdup(const toolbox_memfuncs* fun, const char* src, char** output) {
+    if (!fun || !src || !output) return TOOLBOX_ERROR_INVALID_PARAM;
+    
+    size_t len = strlen(src);
+    
+    // check for overflow
+    if (len == DHASHTABLE_SIZE_MAX) return TOOLBOX_ERROR_MEMORY_ALLOC;
+    
+    char* str = (char*)toolbox_custom_malloc(fun, len + 1);
+    if (!str) return TOOLBOX_ERROR_MEMORY_ALLOC;
+    
+    memcpy(str, src, len + 1);
+    *output = str;
+    
+    return TOOLBOX_SUCCESS;
+}
+
+/// @brief improved hash function with overflow protection
+static unsigned long dhash_djb2_hash(const char *str) {
+    if (!str) return 0;
+    if (DHASHTABLE_SIZE == 0) return 0;
+    
+    unsigned long hash = 5381;
+    int c;
+    
+    while ((c = *str++)) {
+        // use unsigned overflow (defined behavior in C)
+        hash = ((hash << 5) + hash) + (unsigned long)c;  // hash * 33 + c
+        // mix to reduce collisions, without UB
+        hash ^= (hash >> 16);
+    }
+    
+    return hash % DHASHTABLE_SIZE;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// external
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+TOOLBOX_API dhashtable* dhashtable_init(void) {
+    return dhashtable_init_memfuncs(&TOOLBOX_DEFAULT_MEMFUNCS);
+}
+
+TOOLBOX_API dhashtable* dhashtable_init_memfuncs(const toolbox_memfuncs* memfuncs)
+{
+    const toolbox_memfuncs* actual_memfuncs = memfuncs ? memfuncs : &TOOLBOX_DEFAULT_MEMFUNCS;
+    
+    dhashtable* outHashtable = (dhashtable*)toolbox_custom_malloc(actual_memfuncs, sizeof(dhashtable));
+    if (!outHashtable) return NULL;
+    
+    for (size_t i = 0; i < DHASHTABLE_SIZE; i++) {
+        outHashtable->buckets[i] = NULL;
+    }
+    
+    outHashtable->memfuncs = *actual_memfuncs;
+    outHashtable->count = 0;
+    
+    return outHashtable;
+}
+
+TOOLBOX_API void dhashtable_destroy(dhashtable* table) {
+    if (!table) return;
+    
+    for (size_t i = 0; i < DHASHTABLE_SIZE; i++) {
+        dhash* entry = table->buckets[i];
+        while (entry) {
+            dhash* next = entry->next;
+            if (entry->key) {
+                toolbox_custom_free(&table->memfuncs, entry->key);
+            }
+            toolbox_custom_free(&table->memfuncs, entry);
+            entry = next;
+        }
+    }
+    toolbox_custom_free(&table->memfuncs, table);
+}
+
+TOOLBOX_API toolbox_result dhashtable_insert(dhashtable* table, const char* key, void* value) {
+    if (!table || !key) return TOOLBOX_ERROR_INVALID_PARAM;
+    
+    if (table->count == DHASHTABLE_SIZE_MAX) return TOOLBOX_ERROR_FULL;
+    
+    unsigned long index = dhash_djb2_hash(key);
+    if (index >= DHASHTABLE_SIZE) return TOOLBOX_ERROR_INVALID_PARAM;
+    
+    // check if key already exists
+    dhash* current = table->buckets[index];
+    while (current) {
+        if (current->key && strcmp(current->key, key) == 0) {
+            current->value = value; // Update existing
+            return TOOLBOX_SUCCESS;
+        }
+        current = current->next;
+    }
+    
+    dhash* new_entry = (dhash*)toolbox_custom_malloc(&table->memfuncs, sizeof(dhash));
+    if (!new_entry) return TOOLBOX_ERROR_MEMORY_ALLOC;
+    
+    new_entry->key = NULL;
+    new_entry->value = value;
+    new_entry->next = NULL;
+    
+    // duplicate key
+    toolbox_result result = internal_strdup(&table->memfuncs, key, &new_entry->key);
+    if (result != TOOLBOX_SUCCESS) {
+        toolbox_custom_free(&table->memfuncs, new_entry);
+        return result;
+    }
+    
+    // insert at beginning of chain
+    new_entry->next = table->buckets[index];
+    table->buckets[index] = new_entry;
+    table->count++;
+    
+    return TOOLBOX_SUCCESS;
+}
+
+TOOLBOX_API toolbox_result dhashtable_delete(dhashtable* table, const char* key) {
+    if (!table || !key) return TOOLBOX_ERROR_INVALID_PARAM;
+    
+    unsigned long index = dhash_djb2_hash(key);
+    if (index >= DHASHTABLE_SIZE) return TOOLBOX_ERROR_INVALID_PARAM;
+    
+    dhash* current = table->buckets[index];
+    dhash* prev = NULL;
+    
+    while (current) {
+        if (current->key && strcmp(current->key, key) == 0) {
+            if (prev) {
+                prev->next = current->next;
+            } else {
+                table->buckets[index] = current->next;
+            }
+            
+            if (current->key) {
+                toolbox_custom_free(&table->memfuncs, current->key);
+            }
+            toolbox_custom_free(&table->memfuncs, current);
+            table->count--;
+            
+            return TOOLBOX_SUCCESS;
+        }
+        prev = current;
+        current = current->next;
+    }
+    
+    return TOOLBOX_ERROR_NOT_FOUND;
+}
+
+TOOLBOX_API void* dhashtable_lookup(dhashtable* table, const char* key)
+{
+    if (!table || !key) return NULL;
+    
+    unsigned long index = dhash_djb2_hash(key);
+    if (index >= DHASHTABLE_SIZE) return NULL;
+    
+    const dhash* current = table->buckets[index];
+    
+    while (current) {
+        if (current->key && strcmp(current->key, key) == 0) {
+            return current->value;
+        }
+        current = current->next;
+    }
+    
+    return NULL;
+}
+
+TOOLBOX_API bool dhashtable_contains(dhashtable* table, const char* key) {
+    return dhashtable_lookup(table, key) != NULL;
+}
+
+TOOLBOX_API size_t dhashtable_count(dhashtable* table) {
+    return table ? table->count : 0;
+}
+
+TOOLBOX_API void dhashtable_clear(dhashtable* table) {
+    if (!table) return;
+    
+    for (size_t i = 0; i < DHASHTABLE_SIZE; i++) {
+        dhash* entry = table->buckets[i];
+        while (entry) {
+            dhash* next = entry->next;
+            if (entry->key) {
+                toolbox_custom_free(&table->memfuncs, entry->key);
+            }
+            toolbox_custom_free(&table->memfuncs, entry);
+            entry = next;
+        }
+        table->buckets[i] = NULL;
+    }
+    table->count = 0;
+}
+
+TOOLBOX_API void dhashtable_foreach(dhashtable* table, bool (*callback)(const char* key, void* value, void* userdata), void* userdata) {
+    if (!table || !callback) return;
+    
+    for (size_t i = 0; i < DHASHTABLE_SIZE; i++) {
+        dhash* entry = table->buckets[i];
+        while (entry) {
+            if (entry->key) {
+                if (!callback(entry->key, entry->value, userdata)) {
+                    return; // stop iteration if callback returns false
+                }
+            }
+            entry = entry->next;
+        }
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+/* HEADER_ONLY_ASSEMBLER_STOP */

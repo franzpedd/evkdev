@@ -1,0 +1,31 @@
+# remove binaries in general
+*.exe
+
+# remove a lot of things from build
+build/CMakeFiles
+build/linux-x64/
+build/linux-x86/
+build/macos-x64/
+build/macos-x86/
+build/win32x64/
+build/win32x86/
+build/other-x64/
+build/other-x86/
+build/cmake_install.cmake
+build/CMakeCache.txt
+build/spv
+Makefile
+
+# remove binaries from examples
+examples/x11_hellosprite
+examples/wl_hellosprite
+
+# remove wayland generated code (user should handle himself this)
+examples/xdg-decoration-client-protocol.h
+examples/xdg-decoration-protocol.c
+examples/xdg-shell-client-protocol.h
+examples/xdg-shell-protocol.c
+
+# remove binaries from utility
+utility/headeronly_assembler/headeronly_assembler
+utility/shader_dev/shader_dev
